@@ -77,15 +77,25 @@ export class ContextMemory {
     this.calibrationFactor = 1;
     this.calibrationModel = undefined;
     this.lastCalibrationSample = undefined;
+    this.observedCacheCostRatio = undefined;
+    this.hasObservedCache = false;
+    this.uncachedLargeStreak = 0;
   }
   get options() { return this.config.contextOptimization; }
   get enabled() { return this.config.enabled && this.options.enabled; }
+  resetCacheObservations() {
+    this.observedCacheCostRatio = undefined;
+    this.hasObservedCache = false;
+    this.uncachedLargeStreak = 0;
+  }
   saveSessionState() {
     if (!this.archive.db) return;
     this.archive.saveUsage(`session:${this.sessionId}`, {
       lastGcTurn: Number.isFinite(this.lastGcTurn) && this.lastGcTurn >= 0 ? this.lastGcTurn : null,
       calibrationFactor: this.calibrationFactor,
       calibrationModel: this.calibrationModel ?? null,
+      observedCacheCostRatio: Number.isFinite(this.observedCacheCostRatio) ? this.observedCacheCostRatio : null,
+      hasObservedCache: this.hasObservedCache,
     });
   }
   onCompact() {
@@ -100,15 +110,44 @@ export class ContextMemory {
       return;
     }
     const usage = message.usage;
-    const actualInput = (usage?.input ?? 0) + (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0);
+    const inputTokens = usage?.input ?? 0;
+    const cacheReadTokens = usage?.cacheRead ?? 0;
+    const cacheWriteTokens = usage?.cacheWrite ?? 0;
+    const actualInput = inputTokens + cacheReadTokens + cacheWriteTokens;
     const modelKey = `${message.provider ?? ''}:${message.model ?? ''}`;
+    if (modelKey && this.calibrationModel && this.calibrationModel !== modelKey) {
+      this.calibrationFactor = 1;
+      this.resetCacheObservations();
+    }
     const sample = this.lastCalibrationSample;
     this.lastCalibrationSample = undefined;
-    // 过滤多工具并发切片回报的极小分摊样本，避免拉低正常上下文校准系数。
+    const isFullWindowSample = !sample || sample.uncalibratedTokens < 16384 || actualInput >= sample.uncalibratedTokens * 0.45;
+    if (actualInput > 0 && isFullWindowSample) {
+      if (cacheReadTokens > 0 || cacheWriteTokens > 0) {
+        this.hasObservedCache = true;
+        this.uncachedLargeStreak = 0;
+        if (inputTokens > 0 && cacheReadTokens > 0 && usage?.cost?.input > 0 && usage?.cost?.cacheRead >= 0) {
+          const unitIn = usage.cost.input / inputTokens;
+          const unitCache = usage.cost.cacheRead / cacheReadTokens;
+          const costRatio = unitIn > 0 ? unitCache / unitIn : NaN;
+          if (Number.isFinite(costRatio) && costRatio >= 0.005 && costRatio <= 0.99) {
+            this.observedCacheCostRatio = Number.isFinite(this.observedCacheCostRatio)
+              ? 0.4 * costRatio + 0.6 * this.observedCacheCostRatio
+              : costRatio;
+          }
+        }
+      } else if (actualInput >= Math.max(4096, this.options.gc.minCacheableTokens)) {
+        this.uncachedLargeStreak++;
+      }
+    }
+    // 过滤多工具并发切片回报的极小分摊样本，同时支持英文代码场景向下校准与中文场景向上校准。
     if (sample && sample.modelKey === modelKey && actualInput > 0 && sample.uncalibratedTokens >= 16384 &&
-      actualInput >= sample.uncalibratedTokens * 0.25) {
-      const ratio = Math.max(1, Math.min(1.8, actualInput / sample.uncalibratedTokens));
+      actualInput >= sample.uncalibratedTokens * 0.45) {
+      const ratio = Math.max(0.6, Math.min(1.8, actualInput / sample.uncalibratedTokens));
       this.calibrationFactor = this.calibrationFactor === 1 ? ratio : 0.35 * ratio + 0.65 * this.calibrationFactor;
+      this.calibrationModel = modelKey;
+      try { this.saveSessionState(); } catch { /* 故障时忽略辅助状态持久化。 */ }
+    } else if (this.hasObservedCache && modelKey) {
       this.calibrationModel = modelKey;
       try { this.saveSessionState(); } catch { /* 故障时忽略辅助状态持久化。 */ }
     }
@@ -147,9 +186,13 @@ export class ContextMemory {
     const savedState = this.archive.usage(`session:${this.sessionId}`);
     this.lastGcTurn = Number.isSafeInteger(savedState.lastGcTurn) && savedState.lastGcTurn >= 0 && savedState.lastGcTurn <= this.turn
       ? savedState.lastGcTurn : -Infinity;
-    this.calibrationFactor = Number.isFinite(savedState.calibrationFactor) && savedState.calibrationFactor >= 1 && savedState.calibrationFactor <= 1.8
+    this.calibrationFactor = Number.isFinite(savedState.calibrationFactor) && savedState.calibrationFactor >= 0.6 && savedState.calibrationFactor <= 1.8
       ? savedState.calibrationFactor : 1;
     this.calibrationModel = typeof savedState.calibrationModel === 'string' ? savedState.calibrationModel : undefined;
+    this.observedCacheCostRatio = Number.isFinite(savedState.observedCacheCostRatio) && savedState.observedCacheCostRatio >= 0.005 && savedState.observedCacheCostRatio <= 0.99
+      ? savedState.observedCacheCostRatio : undefined;
+    this.hasObservedCache = Boolean(savedState.hasObservedCache);
+    this.uncachedLargeStreak = 0;
     this.lastCalibrationSample = undefined;
   }
   setTurn() { this.turn++; }
@@ -519,57 +562,225 @@ export class ContextMemory {
       (latestTest ? 10 : 0) - (o.isError ? 4 : 0) - (o.durationSeconds > 10 ? 5 : 0) + (o.stale ? 2 : 0);
   }
 
-  shouldTriggerGC({ activeTokens, window, activePressure, reclaimableTokens, candidates }) {
-    if (!candidates.length || reclaimableTokens <= 0) return { trigger: false, reason: 'none' };
-    if (this.forceGC) return { trigger: true, reason: 'forced' };
-    const t = this.options.thresholds;
+  resolveCacheProfile(ctx = {}) {
     const g = this.options.gc;
-    const share = activeTokens > 0 ? reclaimableTokens / activeTokens : 0;
-    const remainingAfterGC = Math.max(0, activeTokens - reclaimableTokens);
-    const sinceLastGC = Number.isFinite(this.lastGcTurn) && this.lastGcTurn >= 0 ? Math.max(0, this.turn - this.lastGcTurn) : Infinity;
-    const cooldownActive = sinceLastGC < g.cooldownTurns;
-    const scale = (tokens, ratio) => Number.isFinite(window) && window > 0 ? Math.min(tokens, Math.round(window * ratio)) : tokens;
+    const cost = ctx.model?.cost;
+    const hasExplicitCost = Boolean(cost && typeof cost.input === 'number' && cost.input > 0);
+    const declaresDiscount = hasExplicitCost && typeof cost.cacheRead === 'number' && cost.cacheRead >= 0 && cost.cacheRead < cost.input;
+    const declaresNoDiscount = hasExplicitCost && typeof cost.cacheRead === 'number' && cost.cacheRead >= cost.input;
+    if (declaresNoDiscount) {
+      return { cacheEnabled: false, cacheReadRatio: 1, writeMultiplier: 1 };
+    }
+    if (!declaresDiscount && !this.hasObservedCache && this.uncachedLargeStreak >= 2) {
+      return { cacheEnabled: false, cacheReadRatio: 1, writeMultiplier: 1 };
+    }
+    let cacheReadRatio = g.defaultCacheReadRatio;
+    if (declaresDiscount) {
+      cacheReadRatio = Math.max(0.005, Math.min(0.95, cost.cacheRead / cost.input));
+    } else if (Number.isFinite(this.observedCacheCostRatio)) {
+      cacheReadRatio = Math.max(0.005, Math.min(0.95, this.observedCacheCostRatio));
+    }
+    const writeMultiplier = hasExplicitCost && typeof cost.cacheWrite === 'number' && cost.cacheWrite > cost.input
+      ? Math.max(1, Math.min(2, cost.cacheWrite / cost.input))
+      : 1;
+    return { cacheEnabled: true, cacheReadRatio, writeMultiplier };
+  }
 
-    // 低于最小可缓存规模的微型上下文（如独立单元测试）不存在真实缓存惩罚。
-    if (activeTokens < Math.min(4096, g.minCacheableTokens)) {
-      return { trigger: true, reason: 'small_context' };
+  // 评估全部后缀切入点（cutIndex），结合总窗口水位、窗口回收占比与 Prompt Cache 摊销净收益挑选最优回收方案。
+  planGC({ calibratedEstimates, activeTokens, window, activePressure, candidates, cachedBoundaryIdx, cacheProfile }) {
+    const empty = { trigger: false, reason: 'none', cutIndex: Infinity, reclaimTokens: 0, windowShare: 0,
+      preservedCacheTokens: 0, invalidatedCacheTokens: 0, cacheKeepRatio: 1, breakevenTurns: 0, netSavings: 0 };
+    if (!candidates.length || activeTokens <= 0) return empty;
+
+    const byMessage = new Map();
+    for (const c of candidates) {
+      if (c.subsumedByWhole) continue;
+      byMessage.set(c.i, (byMessage.get(c.i) ?? 0) + c.savingTokens);
     }
-    // 极小剩余上下文，或压倒性垃圾占比（>= 70%）且已过最小防抖间隔（>= 2 turns），立即回收。
-    if ((remainingAfterGC <= g.minCacheableTokens && share >= 0.5 && sinceLastGC >= 2) ||
-        (share >= 0.7 && reclaimableTokens >= scale(16384, 0.15) && sinceLastGC >= 2)) {
-      return { trigger: true, reason: 'dominant_garbage' };
+    const indices = [...byMessage.keys()].sort((a, b) => a - b);
+    if (!indices.length) return empty;
+
+    const cal = calibratedEstimates.calFactor ?? 1;
+    const groups = indices.map((index) => ({
+      index,
+      savingTokens: Math.max(1, Math.round(byMessage.get(index) * cal)),
+    }));
+    const totalReclaim = groups.reduce((sum, g) => sum + g.savingTokens, 0);
+    if (totalReclaim <= 0) return empty;
+
+    const prefix = new Array(calibratedEstimates.length + 1).fill(0);
+    for (let i = 0; i < calibratedEstimates.length; i++) {
+      prefix[i + 1] = prefix[i] + calibratedEstimates[i];
     }
+    const g = this.options.gc;
+    const t = this.options.thresholds;
+    const { cacheEnabled, cacheReadRatio, writeMultiplier } = cacheProfile;
+    const hasWindow = Number.isFinite(window) && window > 0;
+    const boundedCachedIdx = cacheEnabled ? Math.max(0, Math.min(calibratedEstimates.length, cachedBoundaryIdx)) : 0;
+    const cachedPrefixTotal = Math.round(prefix[boundedCachedIdx]);
+    const hNormal = g.amortizationTurns;
+    const hLowMed = Math.max(6, Math.round(hNormal * 0.75));
+    const hHigh = Math.max(hNormal, g.highPressureAmortizationTurns);
+    const pressureProgress = Math.max(0, Math.min(1, (activePressure - t.low) / Math.max(0.01, t.high - t.low)));
+    const hDynamic = Math.round(hLowMed + (hHigh - hLowMed) * pressureProgress);
+    const missPenaltyRate = Math.max(0, writeMultiplier - cacheReadRatio);
+
+    let rollingReclaim = 0;
+    let rollingCachedReclaim = 0;
+    const plans = new Array(groups.length);
+    for (let q = groups.length - 1; q >= 0; q--) {
+      const grp = groups[q];
+      rollingReclaim += grp.savingTokens;
+      if (grp.index < boundedCachedIdx) rollingCachedReclaim += grp.savingTokens;
+      const cutIndex = grp.index;
+      const preserved = Math.min(cachedPrefixTotal, Math.round(prefix[cutIndex]));
+      const invalidated = cacheEnabled
+        ? Math.max(0, cachedPrefixTotal - preserved - rollingCachedReclaim)
+        : 0;
+      const denomAfter = preserved + invalidated;
+      const cacheKeepRatio = (!cacheEnabled || cachedPrefixTotal < g.minCacheableTokens || denomAfter <= 0)
+        ? 1
+        : preserved / denomAfter;
+      const perTurnCachedSave = cacheReadRatio * rollingReclaim;
+      const upfrontMissCost = missPenaltyRate * invalidated;
+      const breakevenTurns = invalidated <= 0 || upfrontMissCost <= 0
+        ? 0
+        : Math.max(0, upfrontMissCost / Math.max(1e-6, perTurnCachedSave) - 1);
+      const netAt = (horizon) => (horizon + 1) * perTurnCachedSave - upfrontMissCost;
+      plans[q] = {
+        cutIndex,
+        reclaimTokens: rollingReclaim,
+        windowShare: hasWindow ? rollingReclaim / window : rollingReclaim / Math.max(1, activeTokens),
+        activeShare: rollingReclaim / Math.max(1, activeTokens),
+        preservedCacheTokens: preserved,
+        invalidatedCacheTokens: invalidated,
+        cacheKeepRatio,
+        breakevenTurns,
+        netSavingsLowMed: netAt(hLowMed),
+        netSavingsDynamic: netAt(hDynamic),
+        netSavingsHigh: netAt(hHigh),
+      };
+    }
+
+    if (this.forceGC) {
+      return { trigger: true, reason: 'forced', ...plans[0], netSavings: plans[0].netSavingsDynamic };
+    }
+
+    const requiredTokens = (minTokens, windowShare) => hasWindow
+      ? Math.max(32, Math.round(window * windowShare))
+      : minTokens;
+    const sinceLastGC = Number.isFinite(this.lastGcTurn) && this.lastGcTurn >= 0
+      ? Math.max(0, this.turn - this.lastGcTurn)
+      : Infinity;
+    const pickBestNet = (list, key) => list.reduce((best, cur) => (
+      cur[key] > best[key] || (cur[key] === best[key] && cur.invalidatedCacheTokens < best.invalidatedCacheTokens) ? cur : best
+    ));
+    const pickMinInvalidated = (list) => list.reduce((best, cur) => (
+      cur.invalidatedCacheTokens < best.invalidatedCacheTokens ||
+      (cur.invalidatedCacheTokens === best.invalidatedCacheTokens && cur.reclaimTokens > best.reclaimTokens) ? cur : best
+    ));
+
+    // 1. 紧急防溢出水位（>= emergency）：优先用最小缓存破坏把投影后水位压回安全线以下。
     if (activePressure >= t.emergency) {
-      const relievesEmergency = Number.isFinite(window) && window > 0 && (remainingAfterGC / window) < t.emergency;
-      if (relievesEmergency || (reclaimableTokens >= scale(g.emergencyMinBatchTokens, 0.02) && share >= 0.01)) {
-        return { trigger: true, reason: 'emergency' };
+      const safeTarget = Math.min(t.high, t.emergency - 0.08);
+      const toSafe = hasWindow ? plans.filter((p) => (activeTokens - p.reclaimTokens) / window <= safeTarget) : [];
+      if (toSafe.length) {
+        const chosen = pickMinInvalidated(toSafe);
+        return { trigger: true, reason: 'emergency', ...chosen, netSavings: chosen.netSavingsHigh };
       }
-      return { trigger: false, reason: 'trivial_savings' };
+      const relieves = hasWindow ? plans.filter((p) => (activeTokens - p.reclaimTokens) / window < t.emergency) : [];
+      if (relieves.length) {
+        const chosen = pickMinInvalidated(relieves);
+        return { trigger: true, reason: 'emergency', ...chosen, netSavings: chosen.netSavingsHigh };
+      }
+      const minEmergency = requiredTokens(g.emergencyMinBatchTokens, g.emergencyMinWindowShare);
+      const viable = plans.filter((p) => p.reclaimTokens >= minEmergency && p.activeShare >= 0.02);
+      if (viable.length) {
+        const chosen = pickBestNet(viable, 'netSavingsHigh');
+        return { trigger: true, reason: 'emergency', ...chosen, netSavings: chosen.netSavingsHigh };
+      }
+      return { ...empty, reason: 'trivial_savings' };
     }
+
+    // 2. 高水位防 Compact 预警区（high <= pressure < emergency）：延缓全量丢失缓存的原生 Compact。
     if (activePressure >= t.high) {
-      if (sinceLastGC >= 2 && reclaimableTokens >= scale(g.highPressureMinBatchTokens, 0.04) && share >= g.highPressureMinBatchShare) {
-        return { trigger: true, reason: 'high' };
+      if (sinceLastGC < Math.min(4, g.cooldownTurns)) return { ...empty, reason: 'cooldown' };
+      const minHigh = requiredTokens(g.highPressureMinBatchTokens, g.highPressureMinWindowShare);
+      const viable = plans.filter((p) => p.reclaimTokens >= minHigh && p.activeShare >= g.highPressureMinBatchShare);
+      if (!viable.length) return { ...empty, reason: 'insufficient_window_share' };
+      const positive = viable.filter((p) => p.netSavingsHigh >= 0);
+      if (positive.length) {
+        const chosen = pickBestNet(positive, 'netSavingsHigh');
+        return { trigger: true, reason: 'high', ...chosen, netSavings: chosen.netSavingsHigh };
       }
-      return { trigger: false, reason: sinceLastGC < 2 ? 'cooldown' : 'insufficient_batch' };
+      const targetAfterHigh = (t.medium + t.high) / 2;
+      const reliefCandidates = hasWindow
+        ? viable.filter((p) => (activeTokens - p.reclaimTokens) / window <= targetAfterHigh)
+        : [];
+      const chosen = reliefCandidates.length
+        ? pickMinInvalidated(reliefCandidates)
+        : viable.reduce((best, cur) => (
+          (cur.reclaimTokens - cur.invalidatedCacheTokens) > (best.reclaimTokens - best.invalidatedCacheTokens) ? cur : best
+        ));
+      return { trigger: true, reason: 'high_compact_guard', ...chosen, netSavings: chosen.netSavingsHigh };
     }
-    if (cooldownActive) return { trigger: false, reason: 'cooldown' };
+
+    // 3. 常规水位冷却门控：保护已重建的前缀缓存完成摊销回本。
+    const effectiveCooldown = cacheEnabled ? g.cooldownTurns : Math.min(4, g.cooldownTurns);
+    if (sinceLastGC < effectiveCooldown) return { ...empty, reason: 'cooldown' };
+
+    // 4. 常规偏高水位（medium <= pressure < high）：必须同时满足总窗口占比门槛、正净收益与前缀缓存保留率。
     if (activePressure >= t.medium) {
-      if (reclaimableTokens >= scale(g.minBatchTokens, 0.05) && share >= g.minBatchShare) {
-        return { trigger: true, reason: 'medium' };
+      const minMed = requiredTokens(g.minBatchTokens, g.minWindowShare);
+      const sized = plans.filter((p) => p.reclaimTokens >= minMed && p.activeShare >= g.minBatchShare);
+      if (!sized.length) return { ...empty, reason: 'insufficient_window_share' };
+      if (!cacheEnabled) {
+        return { trigger: true, reason: 'medium_uncached', ...sized[0], netSavings: sized[0].netSavingsDynamic };
       }
-      return { trigger: false, reason: 'insufficient_batch' };
+      const profitable = sized.filter((p) =>
+        p.netSavingsDynamic > 0 && (p.cacheKeepRatio >= g.minPrefixCacheKeepRatio || p.breakevenTurns <= 6));
+      if (!profitable.length) return { ...empty, reason: 'negative_cache_roi' };
+      const chosen = pickBestNet(profitable, 'netSavingsDynamic');
+      return { trigger: true, reason: 'medium', ...chosen, netSavings: chosen.netSavingsDynamic };
     }
+
+    // 5. 中低水位（low <= pressure < medium）：要求更高的总窗口回收比例（>= 15%）与快速回本。
     if (activePressure >= t.low) {
-      if (reclaimableTokens >= scale(g.lowMediumMinBatchTokens, 0.05) && share >= g.lowMediumMinBatchShare) {
-        return { trigger: true, reason: 'low_medium' };
+      const minLowMed = requiredTokens(g.lowMediumMinBatchTokens, g.lowMediumMinWindowShare);
+      const sized = plans.filter((p) => p.reclaimTokens >= minLowMed && p.activeShare >= g.lowMediumMinBatchShare);
+      if (!sized.length) return { ...empty, reason: 'insufficient_window_share' };
+      if (!cacheEnabled) {
+        return { trigger: true, reason: 'low_medium_uncached', ...sized[0], netSavings: sized[0].netSavingsDynamic };
       }
-      return { trigger: false, reason: 'insufficient_batch' };
+      const minKeep = Math.max(0.6, g.minPrefixCacheKeepRatio);
+      const profitable = sized.filter((p) =>
+        p.netSavingsDynamic > 0 && (p.cacheKeepRatio >= minKeep || p.breakevenTurns <= 4));
+      if (!profitable.length) return { ...empty, reason: 'negative_cache_roi' };
+      const chosen = pickBestNet(profitable, 'netSavingsDynamic');
+      return { trigger: true, reason: 'low_medium', ...chosen, netSavings: chosen.netSavingsDynamic };
     }
-    if ((reclaimableTokens >= scale(g.lowPressureMinReclaimTokens, 0.25) && share >= g.lowPressureMinReclaimShare) ||
-        (share >= 0.70 && reclaimableTokens >= scale(16384, 0.15))) {
-      return { trigger: true, reason: 'low_batch' };
+
+    // 6. 低水位保护区（< low）：默认严格只追加以维持最高缓存命中率；仅允许队尾巨型无损切入或确认无缓存端点回收。
+    if (!cacheEnabled) {
+      const minUncached = requiredTokens(g.minBatchTokens, g.minWindowShare);
+      const sized = plans.filter((p) => p.reclaimTokens >= minUncached && p.activeShare >= g.minBatchShare);
+      if (sized.length) {
+        return { trigger: true, reason: 'low_uncached', ...sized[0], netSavings: sized[0].netSavingsDynamic };
+      }
+      return { ...empty, reason: 'below_watermark' };
     }
-    return { trigger: false, reason: 'cache_preserved' };
+    const minGiant = requiredTokens(g.lowPressureMinReclaimTokens, g.lowPressureMinWindowShare);
+    const tailGiants = plans.filter((p) =>
+      p.reclaimTokens >= minGiant &&
+      p.activeShare >= g.lowPressureMinReclaimShare &&
+      p.netSavingsLowMed > 0 &&
+      p.breakevenTurns <= 4 &&
+      p.cacheKeepRatio >= 0.75);
+    if (tailGiants.length) {
+      const chosen = pickBestNet(tailGiants, 'netSavingsLowMed');
+      return { trigger: true, reason: 'tail_giant', ...chosen, netSavings: chosen.netSavingsLowMed };
+    }
+    return { ...empty, reason: 'below_watermark' };
   }
 
   async project(messages, ctx = {}) {
@@ -581,6 +792,7 @@ export class ContextMemory {
       this.calibrationFactor = 1;
       this.calibrationModel = modelKey;
       this.lastCalibrationSample = undefined;
+      this.resetCacheObservations();
     }
     const cal = (!modelKey || !this.calibrationModel || this.calibrationModel === modelKey) ? this.calibrationFactor : 1;
     const projectionsMap = this.archive.projectionsForSession(this.sessionId);
@@ -751,17 +963,29 @@ export class ContextMemory {
       }
     }
 
-    // Pass 4：基于真实有效上下文与缓存代价模型决定是否执行批量 GC。
+    // Pass 4：基于窗口水位、最小窗口回收占比与后缀切入点缓存 ROI 模型规划最优批量回收。
+    const calibratedEstimates = effectiveEstimates.map((x) => x * cal);
+    calibratedEstimates.calFactor = cal;
     const uncalibratedActiveTokens = effectiveEstimates.reduce((n, x) => n + x, 0);
     const activeTokens = Math.round(uncalibratedActiveTokens * cal);
     const uncalibratedReclaimable = candidates.reduce((n, c) => n + (c.subsumedByWhole ? 0 : c.savingTokens), 0);
     const reclaimableTokens = Math.round(uncalibratedReclaimable * cal);
-    const window = ctx.model?.contextWindow ?? Infinity;
+    const window = ctx.model?.contextWindow ?? ctx.getContextUsage?.()?.contextWindow ?? Infinity;
     const activePressure = Number.isFinite(window) && window > 0 ? activeTokens / window : 0;
-    const { trigger, reason } = this.shouldTriggerGC({ activeTokens, window, activePressure, reclaimableTokens, candidates });
+    let lastAssistantIdx = -1;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i]?.role === 'assistant') { lastAssistantIdx = i; break; }
+    }
+    const cacheProfile = this.resolveCacheProfile(ctx);
+    const cachedBoundaryIdx = lastAssistantIdx >= 0 ? lastAssistantIdx + 1 : 0;
+    const decision = this.planGC({
+      calibratedEstimates, activeTokens, window, activePressure, candidates, cachedBoundaryIdx, cacheProfile,
+    });
+    const { trigger, reason, cutIndex } = decision;
 
     if (trigger) {
       for (const item of candidates) {
+        if (item.i < cutIndex) continue;
         if (item.j !== undefined && wholeProjected.has(item.i)) continue;
         if (!await this.available(item.o)) continue;
         if (item.isRecallPage) {
@@ -822,6 +1046,16 @@ export class ContextMemory {
     stats.activeEstimatedTokens = activeTokens;
     stats.projectedEstimatedTokens = projectedTokens;
     stats.reclaimableTokens = reclaimableTokens;
+    stats.reclaimedTokens = trigger ? Math.max(0, activeTokens - projectedTokens) : 0;
+    stats.reclaimedWindowShare = trigger && Number.isFinite(window) && window > 0
+      ? Number((Math.max(0, activeTokens - projectedTokens) / window).toFixed(4))
+      : 0;
+    stats.cutMessageIndex = trigger && Number.isFinite(cutIndex) ? cutIndex : null;
+    stats.preservedCacheTokens = trigger ? decision.preservedCacheTokens : null;
+    stats.invalidatedCacheTokens = trigger ? decision.invalidatedCacheTokens : null;
+    stats.cacheKeepRatio = trigger ? Number(decision.cacheKeepRatio.toFixed(4)) : null;
+    stats.expectedBreakevenTurns = trigger ? Number(decision.breakevenTurns.toFixed(1)) : null;
+    stats.cacheReadRatio = Number(cacheProfile.cacheReadRatio.toFixed(4));
     stats.gcTriggered = trigger;
     stats.gcReason = reason;
     stats.calibrationFactor = Number(cal.toFixed(4));

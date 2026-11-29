@@ -18,12 +18,23 @@ const tail = (n = 5) => Array.from({ length: n }, (_, i) => ({ role: 'assistant'
 async function environment(fn, overrides = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'pi-context-test-'));
   let now = Date.now();
+  const defaultUnitGc = {
+    cooldownTurns: 0,
+    lowPressureMinWindowShare: 0.01,
+    lowMediumMinWindowShare: 0.01,
+    minWindowShare: 0.01,
+    highPressureMinWindowShare: 0.01,
+    emergencyMinWindowShare: 0.005,
+    lowMediumMinBatchShare: 0.01,
+    minBatchShare: 0.01,
+    highPressureMinBatchShare: 0.01,
+  };
   const config = normalizeConfiguration({ skipBelowKB: 0, contextOptimization: {
     keepRecentTurns: 1, keepRecentTokens: 0, minimumToolResultBytes: 128, oversizedToolResultBytes: 1024,
-    hotLeaseTurns: 3, hotLeaseSeconds: 2, ...overrides } });
+    hotLeaseTurns: 3, hotLeaseSeconds: 2, gc: defaultUnitGc, ...overrides } });
   const optimizer = new ImageOptimizer({ cacheDir: join(directory, 'cache') });
   const memory = new ContextMemory({ directory: join(directory, 'archive'), config, optimizer, clock: () => now });
-  const ctx = { cwd: directory, model: { contextWindow: 200000 }, sessionManager: { getSessionId: () => 'session-test', getBranch: () => [] } };
+  const ctx = { cwd: directory, model: { contextWindow: 800, cost: { input: 1, cacheRead: 1 } }, sessionManager: { getSessionId: () => 'session-test', getBranch: () => [] } };
   try { await memory.start(ctx); await fn({ directory, memory, config, optimizer, ctx, advance: (ms, turns = 0) => { now += ms; memory.turn += turns; } }); }
   finally { await memory.close(); await rm(directory, { recursive: true, force: true }); }
 }
@@ -300,7 +311,7 @@ test('缓存感知 GC：大窗口低压力碎片与已归档历史不引发频�
     const res = await memory.project(history, geminiCtx);
     assert.equal(res.stats.gcTriggered, false);
   }
-}, { keepRecentTurns: 4, keepRecentTokens: 12000, minimumToolResultBytes: 4096, oversizedToolResultBytes: 32768 }));
+}, { keepRecentTurns: 4, keepRecentTokens: 12000, minimumToolResultBytes: 4096, oversizedToolResultBytes: 32768, gc: {} }));
 
 test('缓存感知 GC：UTF-8 中文与 system.sections 估算、usage 动态校准、compact 复位与到期 recall 不单点炸缓存', async () => environment(async ({ directory, memory, config, optimizer, ctx, advance }) => {
   const sys = { role: 'system', content: '', sections: { rules: '中文规则'.repeat(5000) }, timestamp: 1 };
@@ -345,7 +356,7 @@ test('缓存感知 GC：UTF-8 中文与 system.sections 估算、usage 动态校
   assert.equal(reopened.lastGcTurn, memory.turn);
   assert.equal(reopened.calibrationFactor, 1.25);
   await reopened.close();
-}, { keepRecentTurns: 4, keepRecentTokens: 12000, minimumToolResultBytes: 4096, oversizedToolResultBytes: 32768 }));
+}, { keepRecentTurns: 4, keepRecentTokens: 12000, minimumToolResultBytes: 4096, oversizedToolResultBytes: 32768, gc: {} }));
 
 test('pi-antigravity-bridge 镜像工具：agy_edit 多文件失效旧 read、agy_read current 召回、agy_bash 关系与多工具分摊切片校准防护', async () => environment(async ({ directory, memory, ctx }) => {
   const fileA = join(directory, 'a.ts');
@@ -463,5 +474,94 @@ test('pi-antigravity-bridge 镜像工具：agy_edit 多文件失效旧 read、ag
     role: 'assistant', provider: 'antigravity', model: 'gemini-4-neon', stopReason: 'toolUse',
     usage: { input: 10000, cacheRead: 90000, cacheWrite: 0, output: 100 },
   }, { skipCalibration: true });
-  assert.equal(memory.calibrationFactor, calibrated, 'skipCalibration 时不应污染校准系数');
+  assert.equal(calibrationFactorCheck(memory, calibrated), true, 'skipCalibration 时不应污染校准系数');
 }, { keepRecentTurns: 4, keepRecentTokens: 12000, minimumToolResultBytes: 4096, oversizedToolResultBytes: 32768 }));
+
+function calibrationFactorCheck(memory, expected) {
+  return memory.calibrationFactor === expected;
+}
+
+test('新版水位与后缀切入点缓存 ROI 回收算法：拦截低水位小比例回收、跳过前段碎片保住缓存、识别超低缓存价与英文向下校准', async () => environment(async ({ memory, ctx }) => {
+  // 1) 1M 大窗口下即使可回收占比 >= 75%（80k / 100k），因仅占总窗口 ~7.6% 且处于低水位（< 60%），严禁触发 GC 破坏缓存
+  const big1M = { ...ctx, model: { provider: 'antigravity', id: 'gemini-4-neon', contextWindow: 1048576, cost: { input: 3, output: 12, cacheRead: 0.15, cacheWrite: 0 } } };
+  const sys15k = { role: 'system', content: 'x'.repeat(45000), timestamp: 1 };
+  const blob120k = '日志行 abcdef0123456789\n'.repeat(5000); // ~125KB => ~41k tokens
+  await memory.observeResult({ ...result('g1', blob120k), input: { command: 'log1' } }, big1M);
+  await memory.observeResult({ ...result('g2', blob120k), input: { command: 'log2' } }, big1M);
+  memory.turn = 10;
+  const lowWaterHistory = [sys15k, assistant('g1'), result('g1', blob120k), assistant('g2'), result('g2', blob120k), ...tail(6)];
+  const lowRes = await memory.project(lowWaterHistory, big1M);
+  assert.equal(lowRes.stats.gcTriggered, false, '1M 窗口低水位小比例候选不得触发 GC');
+  assert.equal(lowRes.stats.gcReason, 'below_watermark');
+
+  // 2) 后缀切入点优化：200k 窗口（5% 缓存比）处于 ~78% 水位时，跳过最开头 4k 小碎片以保住中间 100k 缓存，仅从队尾切掉 40k 大输出
+  const model200k = { ...ctx, model: { provider: 'codex', id: 'gpt-6.2-sol', contextWindow: 200000, cost: { input: 2, output: 8, cacheRead: 0.1, cacheWrite: 0 } } };
+  const small12kBytes = '早期小输出\n'.repeat(800); // ~12KB => ~4k tokens
+  const dialogChunk = '用户与助手的多轮深度架构讨论上下文内容 '.repeat(500); // ~28KB => ~9.5k tokens
+  const tailGiant60kBytes = '尾部密集构建输出记录 0123456789abcdef\n'.repeat(1600); // ~68KB => ~22.5k tokens
+  await memory.observeResult({ ...result('early-small', small12kBytes), input: { command: 'head' } }, model200k);
+  await memory.observeResult({ ...result('tail-big-1', tailGiant60kBytes), input: { command: 'test1' } }, model200k);
+  await memory.observeResult({ ...result('tail-big-2', tailGiant60kBytes), input: { command: 'test2' } }, model200k);
+  const cutHistory = [
+    sys15k,
+    assistant('early-small'),
+    result('early-small', small12kBytes),
+    ...Array.from({ length: 10 }, (_, idx) => ({ role: idx % 2 === 0 ? 'user' : 'assistant', content: [{ type: 'text', text: dialogChunk }], timestamp: 20 + idx })),
+    assistant('tail-big-1'),
+    result('tail-big-1', tailGiant60kBytes),
+    assistant('tail-big-2'),
+    result('tail-big-2', tailGiant60kBytes),
+    ...Array.from({ length: 5 }, (_, idx) => ({ role: 'assistant', content: [{ type: 'text', text: '尾部近期回复小结 '.repeat(40) }], timestamp: 40 + idx })),
+  ];
+  memory.turn = 30;
+  memory.lastGcTurn = -Infinity;
+  const cutRes = await memory.project(cutHistory, model200k);
+  assert.equal(cutRes.stats.gcTriggered, true, `78% 水位且尾部有 >20% 窗口高收益块应触发 GC: ${JSON.stringify(cutRes.stats)}`);
+  assert.ok(cutRes.stats.cutMessageIndex > 3, `切入点应跳过下标 2 的早期小碎片，实际 cutMessageIndex=${cutRes.stats.cutMessageIndex}`);
+  assert.equal(cutRes.messages[2], cutHistory[2], '切入点之前的早期小工具输出应保持原样不破坏前段缓存');
+  for (let idx = 0; idx < cutRes.stats.cutMessageIndex; idx++) {
+    assert.equal(cutRes.messages[idx], cutHistory[idx], `前缀消息 ${idx} 必须逐引用不变`);
+  }
+  assert.match(cutRes.messages.find((m) => m.toolCallId === 'tail-big-1').content[0].text, /\[已归档 ctx:\/\/tool\//);
+  assert.match(cutRes.messages.find((m) => m.toolCallId === 'tail-big-2').content[0].text, /\[已归档 ctx:\/\/tool\//);
+  assert.ok(cutRes.stats.cacheKeepRatio >= 0.85, `当轮历史缓存保留率应 >= 85%，实际=${cutRes.stats.cacheKeepRatio}`);
+  assert.ok(cutRes.stats.reclaimedWindowShare >= 0.2, `回收量占总窗口比例应 >= 20%，实际=${cutRes.stats.reclaimedWindowShare}`);
+  assert.ok(cutRes.stats.expectedBreakevenTurns <= 5, `回本轮数应 <= 5 轮，实际=${cutRes.stats.expectedBreakevenTurns}`);
+
+  // 3) 超低缓存单价（2% 缓存比，如 DeepSeek）下候选位于最前段导致破坏大量缓存时：中水位拒绝亏本 GC，高水位（>= 90%）启动防 Compact 减压
+  const deepseekModel = { ...ctx, model: { provider: 'deepseek', id: 'deepseek-v4', contextWindow: 200000, cost: { input: 0.15, output: 0.6, cacheRead: 0.003, cacheWrite: 0 } } };
+  await memory.observeResult({ ...result('ds-early-1', tailGiant60kBytes), input: { command: 'early1' } }, deepseekModel);
+  await memory.observeResult({ ...result('ds-early-2', tailGiant60kBytes), input: { command: 'early2' } }, deepseekModel);
+  const frontHeavyMedHistory = [
+    sys15k,
+    assistant('ds-early-1'), result('ds-early-1', tailGiant60kBytes),
+    assistant('ds-early-2'), result('ds-early-2', tailGiant60kBytes),
+    ...Array.from({ length: 10 }, (_, idx) => ({ role: idx % 2 === 0 ? 'user' : 'assistant', content: [{ type: 'text', text: dialogChunk }], timestamp: 50 + idx })),
+    ...tail(5),
+  ];
+  memory.turn = 60;
+  memory.lastGcTurn = -Infinity;
+  const dsMedRes = await memory.project(frontHeavyMedHistory, deepseekModel);
+  assert.equal(dsMedRes.stats.gcTriggered, false, '2% 超低缓存价下前段回收回本过慢，中水位应拒绝亏本 GC');
+  assert.equal(dsMedRes.stats.gcReason, 'negative_cache_roi');
+
+  const frontHeavyHighHistory = [
+    ...frontHeavyMedHistory.slice(0, -5),
+    ...Array.from({ length: 2 }, (_, idx) => ({ role: 'user', content: [{ type: 'text', text: dialogChunk }], timestamp: 80 + idx })),
+    ...tail(5),
+  ];
+  const dsHighRes = await memory.project(frontHeavyHighHistory, deepseekModel);
+  assert.equal(dsHighRes.stats.gcTriggered, true, '升至 90%~95% 高水位时应启动防 Compact 减压');
+  assert.equal(dsHighRes.stats.gcReason, 'high_compact_guard');
+
+  // 4) 英文代码场景向下校准：实测 token 约为静态估算的 0.70 倍时，calibrationFactor 向下收敛
+  const codeCtx = { ...ctx, model: { provider: 'codex', id: 'gpt-code', contextWindow: 400000 } };
+  const asciiCode = 'const alphaBetaGamma = computeSomethingImportant(12345);\n'.repeat(1800); // ~102KB => est ~34k tokens
+  const codeHistory = [{ role: 'user', content: [{ type: 'text', text: asciiCode }] }, ...tail(5)];
+  await memory.project(codeHistory, codeCtx);
+  memory.observeAssistantMessage({
+    role: 'assistant', provider: 'codex', model: 'gpt-code', stopReason: 'stop',
+    usage: { input: 4000, cacheRead: 20000, cacheWrite: 0, output: 100 },
+  });
+  assert.ok(memory.calibrationFactor < 1 && memory.calibrationFactor >= 0.6, `英文代码低 token 密度应支持向下校准: ${memory.calibrationFactor}`);
+}, { keepRecentTurns: 4, keepRecentTokens: 1000, minimumToolResultBytes: 4096, gc: {} }));

@@ -9,16 +9,25 @@ export const contextDefaults = Object.freeze({
   hotLeaseTurns: 4, hotLeaseSeconds: 120, reuseLeaseBonusTurns: 2, maxLeaseTurns: 20,
   thresholds: { low: 0.6, medium: 0.75, high: 0.9, emergency: 0.95, target: 0.6, aggressiveTarget: 0.4 },
   gc: {
+    lowPressureMinWindowShare: 0.25,
+    lowMediumMinWindowShare: 0.15,
+    minWindowShare: 0.12,
+    highPressureMinWindowShare: 0.08,
+    emergencyMinWindowShare: 0.03,
     lowPressureMinReclaimTokens: 65536,
     lowPressureMinReclaimShare: 0.45,
-    lowMediumMinBatchTokens: 49152,
-    lowMediumMinBatchShare: 0.25,
-    minBatchTokens: 32768,
-    minBatchShare: 0.12,
+    lowMediumMinBatchTokens: 32768,
+    lowMediumMinBatchShare: 0.2,
+    minBatchTokens: 24576,
+    minBatchShare: 0.15,
     highPressureMinBatchTokens: 16384,
-    highPressureMinBatchShare: 0.04,
+    highPressureMinBatchShare: 0.08,
     emergencyMinBatchTokens: 4096,
-    cooldownTurns: 8,
+    defaultCacheReadRatio: 0.08,
+    amortizationTurns: 16,
+    highPressureAmortizationTurns: 32,
+    minPrefixCacheKeepRatio: 0.5,
+    cooldownTurns: 12,
     minCacheableTokens: 8192,
   },
   archive: { maxSizeMB: 2048, retentionDays: 30, maxObjectMB: 32, maxFileHashMB: 64, maxMetadataArgumentBytes: 8192, maxSnapshotProofBytes: 1048576, maxSnapshotProofLines: 10000,
@@ -47,22 +56,43 @@ export function modelKey(model) {
   return provider ? `${provider}/${id}` : id;
 }
 
-// 仅判断模型级开关（默认全部模型启用）。
-export function isModelAllowed(config, model) {
+// 在 models 映射中查找显式布尔规则（支持精确键、裸模型 ID 及大小写不敏感回退）。
+export function resolveModelRule(config, model) {
   const map = object(config?.models);
   const fullKey = modelKey(model);
   if (fullKey && typeof map[fullKey] === 'boolean') return map[fullKey];
-  if (model && typeof model === 'object' && typeof model.id === 'string') {
-    const bareId = model.id.trim();
-    if (bareId && typeof map[bareId] === 'boolean') return map[bareId];
+  const slashIndex = fullKey ? fullKey.indexOf('/') : -1;
+  const bareId = (model && typeof model === 'object' && typeof model.id === 'string')
+    ? model.id.trim()
+    : (slashIndex >= 0 ? fullKey.slice(slashIndex + 1) : '');
+  if (bareId && typeof map[bareId] === 'boolean') return map[bareId];
+  if (fullKey) {
+    const lowerFull = fullKey.toLowerCase();
+    for (const [k, v] of Object.entries(map)) {
+      if (typeof v === 'boolean' && k.toLowerCase() === lowerFull) return v;
+    }
   }
-  return true;
+  if (bareId) {
+    const lowerBare = bareId.toLowerCase();
+    for (const [k, v] of Object.entries(map)) {
+      if (typeof v === 'boolean' && k.toLowerCase() === lowerBare) return v;
+    }
+  }
+  return undefined;
 }
 
-// 结合全局开关与模型级开关，判断当前模型是否启用优化功能。
+// 仅判断模型级规则（未显式配置时默认允许）。
+export function isModelAllowed(config, model) {
+  const explicit = resolveModelRule(config, model);
+  return explicit === undefined ? true : explicit;
+}
+
+// 结合模型级显式规则与全局默认开关，判断当前模型是否实际启用优化功能。
+// 模型级显式配置（true/false）优先于全局默认开关，使全局关闭下单独开启的模型能够立即生效。
 export function isModelEnabled(config, model) {
-  if (config?.enabled === false) return false;
-  return isModelAllowed(config, model);
+  const explicit = resolveModelRule(config, model);
+  if (typeof explicit === 'boolean') return explicit;
+  return config?.enabled !== false;
 }
 
 export function normalizeConfiguration(raw = {}) {
@@ -90,6 +120,11 @@ export function normalizeConfiguration(raw = {}) {
   c.gc = {};
   const g = object(input.gc);
   for (const [k, lo, hi, integer] of [
+    ['lowPressureMinWindowShare', 0.01, 0.99, false],
+    ['lowMediumMinWindowShare', 0.01, 0.99, false],
+    ['minWindowShare', 0.01, 0.99, false],
+    ['highPressureMinWindowShare', 0.01, 0.99, false],
+    ['emergencyMinWindowShare', 0.005, 0.99, false],
     ['lowPressureMinReclaimTokens', 1024, 1048576, true],
     ['lowPressureMinReclaimShare', 0.01, 0.99, false],
     ['lowMediumMinBatchTokens', 1024, 1048576, true],
@@ -99,6 +134,10 @@ export function normalizeConfiguration(raw = {}) {
     ['highPressureMinBatchTokens', 512, 1048576, true],
     ['highPressureMinBatchShare', 0.01, 0.99, false],
     ['emergencyMinBatchTokens', 256, 1048576, true],
+    ['defaultCacheReadRatio', 0.005, 1, false],
+    ['amortizationTurns', 1, 200, true],
+    ['highPressureAmortizationTurns', 1, 400, true],
+    ['minPrefixCacheKeepRatio', 0, 0.99, false],
     ['cooldownTurns', 0, 100, true],
     ['minCacheableTokens', 0, 262144, true],
   ]) {

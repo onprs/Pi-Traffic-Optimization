@@ -22,7 +22,7 @@ flowchart LR
 
 工具正文、文件 snapshot 和图片可靠落盘后才能用 placeholder 替换历史内容。placeholder 按 session/source 保存，后续请求复用。已投影的历史 prefix 在再次 recall 时保持稳定，取回的数据出现在新的工具返回页中。到期的 recall 页独立归档，因此可以精确取回当时返回的页。
 
-工具正文保护最近的 turn 和 token 工作集。图片按 turn 和 HOT lease 保护，避免少量文本使旧图片长期保留 Base64。图片可以单独替换为 handle，同时保留工具结果的正文。投影采用**缓存感知批量滞回 GC**：压力按应用已有投影后的当前激活上下文（UTF-8 估算并结合实测 API usage 动态校准）计算，不计入早已归档的原文长度；非 GC 轮次保持前缀只追加不修改以保护 Prompt Cache（如 Gemini Implicit Caching），仅当可回收批量达到当前压力分档门槛并满足冷却间隔或达到紧急水位时，一次性批量清理全部已冷却的非保护候选（含到期 recall 页）。
+工具正文保护最近的 turn 和 token 工作集。图片按 turn 和 HOT lease 保护，避免少量文本使旧图片长期保留 Base64。图片可以单独替换为 handle，同时保留工具结果的正文。投影采用**窗口水位门控与后缀切入点缓存成本感知 GC**：压力按应用已有投影后的当前激活上下文（UTF-8 估算并结合实测 API usage 双向动态校准）计算，不计入早已归档的原文长度；结合模型声明或实测的 Prompt Cache 价格比评估所有候选消息切入点的保留前缀缓存、受创失效缓存与预期摊销净收益，自动跳过前段零星小碎片以保护大段已缓存前缀，仅当切入点可回收量达到当前水位对应的模型总窗口占比门槛且具备正缓存净收益（或达到高水位防 Compact / 紧急防溢出水位）时执行回收。
 
 `WARM` 表示通常工作集，`HOT` 表示 recall 后的保护期，`COLD` 表示到期后可驱逐，`ARCHIVED` 表示历史内容已有投影。保护期需要同时经过 turn 和时间条件；重复取回会增加 turn 保护。对象可能对应多个历史位置，usage 是对象级辅助状态。
 
@@ -88,7 +88,7 @@ HTTP/2 观测依赖 Node 的 `http2.client.stream` diagnostics channels；缺少
 
 配置文件不存在或字段缺失时使用 `src/configuration.mjs` 与 `src/optimizer.mjs` 中的默认值；`config.example.json` 列出全部字段，其中 `logging` 为 `off`，代码默认值为 `summary`。修改默认值时同步更新两处和本节表格。以下 KB/MB 容量按 1024 进制计算。
 
-顶层 `models` 字段为 `<provider>/<model>` 到布尔值的映射，默认 `{}`（全部模型默认启用）；某模型设为 `false` 时对该模型关闭图片压缩、上下文归档/投影并隐藏 `context_recall`，仅保留只读流量统计与报告。全局 `enabled: false` 时对全部模型生效，同样保留只读流量统计。
+顶层 `models` 字段为 `<provider>/<model>` 到布尔值的映射（支持裸模型 ID 与大小写不敏感匹配），默认 `{}`（跟随顶层 `enabled` 默认启用）。模型级显式配置优先于全局默认开关：某模型设为 `false` 时对该模型关闭图片压缩、上下文归档/投影并隐藏 `context_recall`，仅保留只读流量统计与报告；全局 `enabled: false` 时未列出的模型默认关闭，显式设为 `true` 的模型单独启用优化并显示图片压缩率；执行 `/traffic-opt off` 会将全局设为关闭并清除单模型显式 `true` 覆盖。
 
 图片参数保持原行为：低于 300 KiB 默认跳过，目标 375 KiB，最长边 1920，默认 quality 82、最低 60、最高 88，保留透明通道；收益不足 5% 使用原图。缓存默认 1024 MiB / 7 天，内存图片缓存为 64 MiB。图片处理或缓存失败时保留原图。原图指扩展收到的 image block，Pi 自身的图片预处理可能已经发生。归档保存原图和选定的优化版本，recall 优先复用已保存版本。
 
@@ -112,17 +112,25 @@ HTTP/2 观测依赖 Node 的 `http2.client.stream` diagnostics channels；缺少
 | `thresholds.low / medium / high / emergency` | .60 / .75 / .90 / .95 | 有效上下文估算压力分级 |
 | `thresholds.target / aggressiveTarget` | .60 / .40 | 历史兼容目标阈值 |
 
-`contextOptimization.gc` 的缓存感知批量回收配置：
+`contextOptimization.gc` 的窗口水位与后缀切入点缓存成本感知回收配置：
 
 | 字段 | 默认值 | 作用 |
 |---|---:|---|
-| `lowPressureMinReclaimTokens` / `lowPressureMinReclaimShare` | 65536 / 0.45 | 低压力（`< low`）触发批量清扫的最小可回收 token 与占比 |
-| `lowMediumMinBatchTokens` / `lowMediumMinBatchShare` | 49152 / 0.25 | 中低缓冲区（`low ~ medium`）批量清扫门槛 |
-| `minBatchTokens` / `minBatchShare` | 32768 / 0.12 | 常规压力（`>= medium`）批量清扫门槛 |
-| `highPressureMinBatchTokens` / `highPressureMinBatchShare` | 16384 / 0.04 | 高压力（`>= high`）批量清扫门槛 |
-| `emergencyMinBatchTokens` | 4096 | 紧急水位（`>= emergency`）最小有效回收下限 |
-| `cooldownTurns` | 8 | 两次非 high/emergency 批量清扫间的最小冷却 turn 数 |
-| `minCacheableTokens` | 8192 | 低于此剩余前缀规模的小型上下文不按大型缓存拦截 |
+| `lowPressureMinWindowShare` | 0.25 | 低水位（`< low`）仅允许队尾巨型污染回收的最小总窗口占比 |
+| `lowMediumMinWindowShare` | 0.15 | 中低水位（`low ~ medium`）触发回收的最小总窗口占比 |
+| `minWindowShare` | 0.12 | 常规水位（`medium ~ high`）触发回收的最小总窗口占比 |
+| `highPressureMinWindowShare` | 0.08 | 高水位（`high ~ emergency`）防 Compact 减压的最小总窗口占比 |
+| `emergencyMinWindowShare` | 0.03 | 紧急水位（`>= emergency`）最小有效减压总窗口占比 |
+| `lowPressureMinReclaimTokens` / `lowPressureMinReclaimShare` | 65536 / 0.45 | 未知窗口下低水位最小可回收 token 与活跃上下文占比下限 |
+| `lowMediumMinBatchTokens` / `lowMediumMinBatchShare` | 32768 / 0.20 | 未知窗口下中低水位最小 token 与活跃上下文占比下限 |
+| `minBatchTokens` / `minBatchShare` | 24576 / 0.15 | 未知窗口下常规水位最小 token 与活跃上下文占比下限 |
+| `highPressureMinBatchTokens` / `highPressureMinBatchShare` | 16384 / 0.08 | 未知窗口下高水位最小 token 与活跃上下文占比下限 |
+| `emergencyMinBatchTokens` | 4096 | 未知窗口下紧急水位最小回收 token 下限 |
+| `defaultCacheReadRatio` | 0.08 | 模型未提供缓存价格字段时的默认缓存读取与原价单价比 |
+| `amortizationTurns` / `highPressureAmortizationTurns` | 16 / 32 | 常规水位与高水位评估缓存净收益的摊销轮数窗口 |
+| `minPrefixCacheKeepRatio` | 0.50 | 常规水位下切入点需保留的最低历史已缓存前缀比例 |
+| `cooldownTurns` | 12 | 两次非高危 GC 之间的最小冷却 turn 数 |
+| `minCacheableTokens` | 8192 | 参与历史缓存保留率护栏判定的最小已缓存前缀规模 |
 
 `contextOptimization.archive` 的配置：
 

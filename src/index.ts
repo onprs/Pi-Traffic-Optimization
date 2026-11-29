@@ -15,7 +15,7 @@ export default async function (pi: ExtensionAPI) {
   const digest = createHash('sha256');
   for (const file of runtimeFiles) digest.update(file).update(readFileSync(join(import.meta.dirname, file)));
   const revision = digest.digest('hex');
-  const [{ ImageOptimizer }, { normalizeConfiguration, modelKey, isModelAllowed, isModelEnabled }, { ContextMemory }, , { TrafficReporter },
+  const [{ ImageOptimizer }, { normalizeConfiguration, modelKey, resolveModelRule, isModelEnabled }, { ContextMemory }, , { TrafficReporter },
     { analyzePayload, inferCandidateModels, isDirectPayloadApi, isProviderPayload, isVirtualModelApi, sourcesFromContext, mib }, { observeRequests }] = await Promise.all(runtimeFiles.map(file =>
       loadNativeModule(pathToFileURL(join(import.meta.dirname, file)).href + '?runtime=' + revision)));
   const toMiB = (value: number) => `${mib(value)} MiB`;
@@ -155,6 +155,16 @@ export default async function (pi: ExtensionAPI) {
   const countDisabledModels = (config = currentConfig) =>
     Object.values(config.models ?? {}).filter((value) => value === false).length;
 
+  const countExplicitEnabledModels = (config = currentConfig) =>
+    Object.values(config.models ?? {}).filter((value) => value === true).length;
+
+  const deleteCaseInsensitiveKey = (map: Record<string, boolean>, target: string) => {
+    const lower = target.toLowerCase();
+    for (const existing of Object.keys(map)) {
+      if (existing.toLowerCase() === lower) delete map[existing];
+    }
+  };
+
   const ensureMemoryStarted = async (ctx: any, modelOverride?: any) => {
     if (!ctx || shutdown) return;
     const active = isModelEnabled(currentConfig, safeModelOf(modelOverride) ?? safeModelOf(ctx) ?? safeModelOf(activeCtx));
@@ -170,12 +180,29 @@ export default async function (pi: ExtensionAPI) {
 
   const setEnabled = (next: boolean, ctx?: any) => {
     const disk = readConfig(configPath);
-    persistConfig({ ...disk, enabled: next });
+    const nextModels: Record<string, boolean> = { ...(disk.models ?? {}) };
+    if (!next) {
+      // 关闭全局开关时清除单模型显式开启项，确保全部模型立即关闭，同时保留历史禁用项。
+      for (const [k, v] of Object.entries(nextModels)) {
+        if (v === true) delete nextModels[k];
+      }
+    } else {
+      // 开启全局开关时清理无裸模型冲突的冗余 true 项。
+      for (const [k, v] of Object.entries(nextModels)) {
+        if (v !== true) continue;
+        const slashIdx = k.indexOf('/');
+        const bareId = slashIdx >= 0 ? k.slice(slashIdx + 1) : '';
+        if (!bareId || resolveModelRule({ models: nextModels }, bareId) !== false) {
+          delete nextModels[k];
+        }
+      }
+    }
+    persistConfig({ ...disk, enabled: next, models: nextModels });
     const active = isModelEnabled(currentConfig, safeModelOf(ctx) ?? safeModelOf(activeCtx));
     memory.config = { ...currentConfig, enabled: active };
     if (!active) memoryStarted = false;
     syncRecallExposure(ctx);
-    if (!next) {
+    if (!active && !next) {
       resetTransientState();
     } else {
       installObservation();
@@ -185,14 +212,22 @@ export default async function (pi: ExtensionAPI) {
   const setModelEnabled = (key: string, next: boolean, ctx?: any) => {
     const disk = readConfig(configPath);
     const nextModels: Record<string, boolean> = { ...(disk.models ?? {}) };
-    if (next) {
-      delete nextModels[key];
-      // 若配置中存在同名裸模型 ID 的禁用规则，显式写入 true 覆盖当前 provider/model。
-      const slashIndex = key.indexOf('/');
-      const bareId = slashIndex >= 0 ? key.slice(slashIndex + 1) : '';
-      if (bareId && nextModels[bareId] === false) nextModels[key] = true;
+    deleteCaseInsensitiveKey(nextModels, key);
+    const slashIndex = key.indexOf('/');
+    const bareId = slashIndex >= 0 ? key.slice(slashIndex + 1) : '';
+    if (disk.enabled !== false) {
+      if (next) {
+        if (bareId && resolveModelRule({ models: nextModels }, bareId) === false) nextModels[key] = true;
+      } else {
+        nextModels[key] = false;
+      }
     } else {
-      nextModels[key] = false;
+      // 全局默认关闭时，显式写入 true 使目标模型立即生效并显示图片压缩率。
+      if (next) {
+        nextModels[key] = true;
+      } else if (bareId && resolveModelRule({ models: nextModels }, bareId) === true) {
+        nextModels[key] = false;
+      }
     }
     persistConfig({ ...disk, models: nextModels });
     const active = isModelEnabled(currentConfig, safeModelOf(ctx) ?? safeModelOf(activeCtx));
@@ -200,6 +235,8 @@ export default async function (pi: ExtensionAPI) {
     if (!active) {
       memoryStarted = false;
       resetTransientState();
+    } else {
+      installObservation();
     }
     syncRecallExposure(ctx);
   };
@@ -207,11 +244,12 @@ export default async function (pi: ExtensionAPI) {
   const resetModelRules = (key?: string, ctx?: any) => {
     const disk = readConfig(configPath);
     const nextModels: Record<string, boolean> = key ? { ...(disk.models ?? {}) } : {};
-    if (key) delete nextModels[key];
+    if (key) deleteCaseInsensitiveKey(nextModels, key);
     persistConfig({ ...disk, models: nextModels });
     const active = isModelEnabled(currentConfig, safeModelOf(ctx) ?? safeModelOf(activeCtx));
     memory.config = { ...currentConfig, enabled: active };
     if (!active) memoryStarted = false;
+    else installObservation();
     syncRecallExposure(ctx);
   };
 
@@ -562,10 +600,18 @@ export default async function (pi: ExtensionAPI) {
     const known = collectKnownModels(ctx);
     const exact = known.find((item) => item.key === trimmed);
     if (exact) return { key: exact.key };
+    const lower = trimmed.toLowerCase();
+    const ciExact = known.find((item) => item.key.toLowerCase() === lower);
+    if (ciExact) return { key: ciExact.key };
     const byId = known.filter((item) => item.id === trimmed);
     if (byId.length === 1) return { key: byId[0].key };
     if (byId.length > 1) {
       return { error: `存在多个同名模型，请指定完整标识：${byId.map((item) => item.key).join('、')}` };
+    }
+    const ciById = known.filter((item) => item.id.toLowerCase() === lower);
+    if (ciById.length === 1) return { key: ciById[0].key };
+    if (ciById.length > 1) {
+      return { error: `存在多个同名模型，请指定完整标识：${ciById.map((item) => item.key).join('、')}` };
     }
     return { key: trimmed };
   };
@@ -609,17 +655,20 @@ export default async function (pi: ExtensionAPI) {
     const currentKey = modelKey(model);
     const active = isModelEnabled(currentConfig, model);
     const disabledCount = countDisabledModels(currentConfig);
+    const explicitEnabledCount = countExplicitEnabledModels(currentConfig);
     const modelPart = currentKey
-      ? `当前模型 ${currentKey}（${isModelAllowed(currentConfig, model) ? '已启用' : '已关闭'}，实际${active ? '生效' : '仅统计流量'}）`
+      ? `当前模型 ${currentKey}（${active ? '已启用' : '已关闭，仅统计流量'}）`
       : '未选择模型';
-    const disabledPart = disabledCount > 0 ? `已关闭 ${disabledCount} 个模型` : '全部模型默认启用';
-    return `全局优化：${enabled ? '开启' : '关闭'}；${modelPart}；${disabledPart}；${formatStatusText(active)}`;
+    const rulePart = enabled
+      ? (disabledCount > 0 ? `已关闭 ${disabledCount} 个模型` : '全部模型默认启用')
+      : (explicitEnabledCount > 0 ? `已单独启用 ${explicitEnabledCount} 个模型` : '全部模型已关闭');
+    return `全局优化：${enabled ? '开启' : '关闭'}；${modelPart}；${rulePart}；${formatStatusText(active)}`;
   };
 
   const applyGlobalEnabled = async (next: boolean, ctx: any) => {
     try {
       setEnabled(next, ctx);
-      if (!next) await reporter.flush();
+      if (!isModelEnabled(currentConfig, safeModelOf(ctx) ?? safeModelOf(activeCtx))) await reporter.flush();
       else {
         reporter.start();
         await ensureMemoryStarted(ctx);
@@ -646,8 +695,7 @@ export default async function (pi: ExtensionAPI) {
       return;
     }
     updateStatus(ctx);
-    const globalHint = !enabled && next ? '（当前全局优化已关闭，执行 /traffic-opt on 后生效）' : '';
-    notify(ctx, `模型 ${key} 已${next ? '启用' : '关闭'}流量优化${next ? '' : '（仅保留流量统计）'}${globalHint}`, 'info');
+    notify(ctx, `模型 ${key} 已${next ? '启用' : '关闭'}流量优化${next ? '' : '（仅保留流量统计）'}`, 'info');
   };
 
   const applyModelReset = async (key: string | undefined, ctx: any) => {
@@ -656,31 +704,40 @@ export default async function (pi: ExtensionAPI) {
       if (isModelEnabled(currentConfig, safeModelOf(ctx) ?? safeModelOf(activeCtx))) {
         reporter.start();
         await ensureMemoryStarted(ctx);
+      } else {
+        await reporter.flush();
       }
     } catch {
       notify(ctx, '流量优化配置保存失败', 'error');
       return;
     }
     updateStatus(ctx);
-    notify(ctx, key ? `模型 ${key} 已恢复默认启用` : '已恢复全部模型默认启用', 'info');
+    notify(ctx, key ? `模型 ${key} 已恢复跟随全局默认（${enabled ? '启用' : '关闭'}）` : `已清除全部模型单独设置（跟随全局默认：${enabled ? '启用' : '关闭'}）`, 'info');
   };
 
   const notifyModelsList = (ctx: any) => {
     const model = safeModelOf(ctx) ?? safeModelOf(activeCtx);
     const currentKey = modelKey(model);
+    const active = isModelEnabled(currentConfig, model);
     const disabledKeys = Object.entries(currentConfig.models ?? {})
       .filter(([, value]) => value === false)
       .map(([key]) => key)
       .sort((a, b) => a.localeCompare(b));
+    const enabledKeys = Object.entries(currentConfig.models ?? {})
+      .filter(([, value]) => value === true)
+      .map(([key]) => key)
+      .sort((a, b) => a.localeCompare(b));
     const lines = [
-      `全局优化：${enabled ? '开启' : '关闭'}（默认全部模型启用）`,
+      `全局默认优化：${enabled ? '开启（未列出的模型默认启用）' : '关闭（未列出的模型默认关闭）'}`,
       currentKey
-        ? `当前模型：${currentKey}（${isModelAllowed(currentConfig, model) ? '已启用' : '已关闭'}）`
+        ? `当前模型：${currentKey}（${active ? '已启用' : '已关闭'}）`
         : '当前模型：未选择',
-      disabledKeys.length > 0
-        ? `已关闭模型（${disabledKeys.length}）：${disabledKeys.join('、')}`
-        : '已关闭模型：无',
     ];
+    if (enabled) {
+      lines.push(disabledKeys.length > 0 ? `已关闭模型（${disabledKeys.length}）：${disabledKeys.join('、')}` : '已关闭模型：无');
+    } else {
+      lines.push(enabledKeys.length > 0 ? `已单独启用模型（${enabledKeys.length}）：${enabledKeys.join('、')}` : '已单独启用模型：无');
+    }
     notify(ctx, lines.join('\n'), 'info');
   };
 
@@ -688,19 +745,28 @@ export default async function (pi: ExtensionAPI) {
     while (true) {
       const entries = collectKnownModels(ctx);
       const disabledCount = countDisabledModels(currentConfig);
+      const explicitEnabledCount = countExplicitEnabledModels(currentConfig);
       const items: Array<{ label: string; run: () => Promise<void> }> = [];
-      if (disabledCount > 0) {
+      if (!enabled) {
         items.push({
-          label: `全部恢复默认启用（当前已关闭 ${disabledCount} 个模型）`,
+          label: '开启全局默认优化（当前默认关闭）',
+          run: () => applyGlobalEnabled(true, ctx),
+        });
+      }
+      if (enabled ? disabledCount > 0 : (disabledCount + explicitEnabledCount) > 0) {
+        items.push({
+          label: enabled
+            ? `全部恢复默认启用（当前已关闭 ${disabledCount} 个模型）`
+            : `清除全部模型单独设置（当前已单独启用 ${explicitEnabledCount} 个模型）`,
           run: () => applyModelReset(undefined, ctx),
         });
       }
       for (const entry of entries) {
-        const allowed = isModelAllowed(currentConfig, entry.key);
+        const active = isModelEnabled(currentConfig, entry.key);
         const currentTag = entry.isCurrent ? ' (当前)' : '';
         items.push({
-          label: `${allowed ? '[已启用]' : '[已关闭]'} ${entry.key}${currentTag}`,
-          run: () => applyModelEnabled(entry.key, !allowed, ctx),
+          label: `${active ? '[已启用]' : '[已关闭]'} ${entry.key}${currentTag}`,
+          run: () => applyModelEnabled(entry.key, !active, ctx),
         });
       }
       if (items.length === 0) {
@@ -709,7 +775,7 @@ export default async function (pi: ExtensionAPI) {
       }
       const title = enabled
         ? '流量优化 - 模型级启用（默认全部启用，选中切换，Esc 退出）'
-        : '流量优化 - 模型级启用（全局开关已关闭，选中切换，Esc 退出）';
+        : '流量优化 - 模型级启用（全局默认已关闭，选中可单独启用，Esc 退出）';
       const picked = await ctx.ui.select(title, items.map((item) => item.label));
       if (!picked) return;
       const selected = items.find((item) => item.label === picked);
@@ -739,23 +805,27 @@ export default async function (pi: ExtensionAPI) {
   const openMainMenu = async (ctx: any) => {
     const model = safeModelOf(ctx) ?? safeModelOf(activeCtx);
     const currentKey = modelKey(model);
-    const currentAllowed = currentKey ? isModelAllowed(currentConfig, model) : true;
+    const currentActive = currentKey ? isModelEnabled(currentConfig, model) : enabled;
     const disabledCount = countDisabledModels(currentConfig);
+    const explicitEnabledCount = countExplicitEnabledModels(currentConfig);
     const items: Array<{ label: string; run: () => Promise<void> | void }> = [
       {
-        label: `全局优化：${enabled ? '已开启 → 点击关闭' : '已关闭 → 点击开启'}`,
+        label: `全局优化：${enabled ? '已开启 → 点击关闭' : `已关闭${explicitEnabledCount > 0 ? `（已启用 ${explicitEnabledCount} 个模型）` : ''} → 点击开启`}`,
         run: () => applyGlobalEnabled(!enabled, ctx),
       },
     ];
     if (currentKey) {
       items.push({
-        label: `当前模型 (${currentKey})：${currentAllowed ? '已启用 → 点击关闭' : '已关闭 → 点击启用'}`,
-        run: () => applyModelEnabled(currentKey, !currentAllowed, ctx),
+        label: `当前模型 (${currentKey})：${currentActive ? '已启用 → 点击关闭' : '已关闭 → 点击启用'}`,
+        run: () => applyModelEnabled(currentKey, !currentActive, ctx),
       });
     }
+    const modelsSummary = enabled
+      ? (disabledCount > 0 ? `（已关闭 ${disabledCount} 个）` : '（默认全部启用）')
+      : (explicitEnabledCount > 0 ? `（已单独启用 ${explicitEnabledCount} 个）` : '（全部已关闭）');
     items.push(
       {
-        label: `模型级启用管理${disabledCount > 0 ? `（已关闭 ${disabledCount} 个）` : '（默认全部启用）'}`,
+        label: `模型级启用管理${modelsSummary}`,
         run: () => openModelsSelector(ctx),
       },
       {
@@ -806,7 +876,7 @@ export default async function (pi: ExtensionAPI) {
           .map((item) => ({
             value: `${head} ${action} ${item.key}`,
             label: item.key,
-            description: `${isModelAllowed(currentConfig, item.key) ? '已启用' : '已关闭'}${item.isCurrent ? ' · 当前' : ''}`,
+            description: `${isModelEnabled(currentConfig, item.key) ? '已启用' : '已关闭'}${item.isCurrent ? ' · 当前' : ''}`,
           }));
         if ((action === 'reset' || action === 'on' || action === 'enable') && 'all'.startsWith(targetPrefix)) {
           candidates.unshift({ value: `${head} ${action} all`, label: 'all', description: '全部模型恢复默认启用' });
@@ -880,9 +950,10 @@ export default async function (pi: ExtensionAPI) {
         if (action === 'status') {
           const resolved = resolveModelTarget(targetArg, ctx, true);
           if (resolved.error || !resolved.key) { notify(ctx, resolved.error ?? USAGE_TEXT, 'warning'); return; }
-          const allowed = isModelAllowed(currentConfig, resolved.key);
-          const effective = enabled && allowed;
-          notify(ctx, `模型 ${resolved.key}：模型级${allowed ? '已启用' : '已关闭'}，当前实际${effective ? '生效' : '仅统计流量'}（全局优化${enabled ? '开启' : '关闭'}）`, 'info');
+          const active = isModelEnabled(currentConfig, resolved.key);
+          const explicit = resolveModelRule(currentConfig, resolved.key);
+          const sourceDesc = typeof explicit === 'boolean' ? `已单独${explicit ? '启用' : '关闭'}` : `跟随全局默认（${enabled ? '开启' : '关闭'}）`;
+          notify(ctx, `模型 ${resolved.key}：当前${active ? '已启用' : '仅统计流量'}（${sourceDesc}）`, 'info');
           updateStatus(ctx);
           return;
         }
@@ -898,13 +969,14 @@ export default async function (pi: ExtensionAPI) {
         }
         if (action === 'on' || action === 'enable' || action === 'off' || action === 'disable' || action === 'toggle') {
           if ((action === 'on' || action === 'enable') && targetArg?.toLowerCase() === 'all') {
+            await applyGlobalEnabled(true, ctx);
             await applyModelReset(undefined, ctx);
             return;
           }
           const resolved = resolveModelTarget(targetArg, ctx, true);
           if (resolved.error || !resolved.key) { notify(ctx, resolved.error ?? USAGE_TEXT, 'warning'); return; }
           const next = action === 'toggle'
-            ? !isModelAllowed(currentConfig, resolved.key)
+            ? !isModelEnabled(currentConfig, resolved.key)
             : (action === 'on' || action === 'enable');
           await applyModelEnabled(resolved.key, next, ctx);
           return;
@@ -942,13 +1014,14 @@ export default async function (pi: ExtensionAPI) {
         }
         if (action === 'on' || action === 'enable' || action === 'off' || action === 'disable' || action === 'toggle') {
           if ((action === 'on' || action === 'enable') && targetArg?.toLowerCase() === 'all') {
+            await applyGlobalEnabled(true, ctx);
             await applyModelReset(undefined, ctx);
             return;
           }
           const resolved = resolveModelTarget(targetArg, ctx, false);
           if (resolved.error || !resolved.key) { notify(ctx, resolved.error ?? USAGE_TEXT, 'warning'); return; }
           const next = action === 'toggle'
-            ? !isModelAllowed(currentConfig, resolved.key)
+            ? !isModelEnabled(currentConfig, resolved.key)
             : (action === 'on' || action === 'enable');
           await applyModelEnabled(resolved.key, next, ctx);
           return;
@@ -1136,6 +1209,8 @@ export default async function (pi: ExtensionAPI) {
   pi.on('agent_settled', async (_event, ctx) => {
     if (shutdown) return;
     if (ctx) activeCtx = ctx;
+    refreshConfigFromDisk();
+    syncRecallExposure(ctx);
     commitPendingAcpFallbacks();
     const modelActive = isModelEnabled(currentConfig, safeModelOf(ctx));
     if (modelActive) {
@@ -1183,12 +1258,7 @@ export default async function (pi: ExtensionAPI) {
   pi.on('before_provider_request', (event, ctx) => {
     if (shutdown) return;
     if (ctx) activeCtx = ctx;
-    // 一个推理步可含 MCP 回传及多次 session/prompt，等待最终快照或统一回退。
-    if (pendingAcpDirect) pendingAcpFallbacks.push(pendingAcpDirect);
-    candidate = undefined;
-    pendingAcpDirect = undefined;
-    pendingAcpContinuation = undefined;
-    waiting.length = 0;
+    let consumed = false;
     try {
       const model = ctx.model;
       if (!model) return;
@@ -1204,6 +1274,13 @@ export default async function (pi: ExtensionAPI) {
       } else if (!isProviderPayload(model.api, event.payload)) {
         return;
       }
+      // 一个推理步可含 MCP 回传及多次 session/prompt，匹配到有效推理载荷后再归入待结算队列。
+      if (pendingAcpDirect) pendingAcpFallbacks.push(pendingAcpDirect);
+      candidate = undefined;
+      pendingAcpDirect = undefined;
+      pendingAcpContinuation = undefined;
+      waiting.length = 0;
+      consumed = true;
       const body = JSON.stringify(event.payload);
       const wireBytes = Buffer.byteLength(body, 'utf8');
       const request: any = {
@@ -1259,7 +1336,15 @@ export default async function (pi: ExtensionAPI) {
         candidate = request;
       }
     } catch { candidate = undefined; pendingAcpDirect = undefined; }
-    finally { context = undefined; imageStats = undefined; imageMetrics = undefined; reusedRecallImageHashes = undefined; projectionStats = undefined; }
+    finally {
+      if (consumed) {
+        context = undefined;
+        imageStats = undefined;
+        imageMetrics = undefined;
+        reusedRecallImageHashes = undefined;
+        projectionStats = undefined;
+      }
+    }
   });
   pi.on('after_provider_response', (event, ctx) => {
     if (shutdown) return;

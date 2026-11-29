@@ -29,7 +29,8 @@ test('Pi 1.x SDK 长会话：真实工具、精确 recall、stale、image page-i
       ...Array.from({ length: 6 }, () => ({ tool: 'bash', args: { command: 'node --version' } })),
       { finish: true },
     ];
-    const r = await runSession({ workspace, output: join(directory, 'run'), steps, verifyDisabled: true, configOverrides: { keepRecentTokens: 0 } });
+    const r = await runSession({ workspace, output: join(directory, 'run'), compactWindow: 50000, steps, verifyDisabled: true,
+      configOverrides: { keepRecentTokens: 0, gc: { cooldownTurns: 2, lowPressureMinWindowShare: 0.01, lowMediumMinWindowShare: 0.01, minWindowShare: 0.01, minBatchShare: 0.05 } } });
     assert.equal(r.executions.filter(e => e.name === 'read').length, 2);
     assert.equal(r.executions.filter(e => e.name === 'context_recall').length, 4);
     assert.ok(r.requests.some(req => JSON.stringify(req.payload).includes('ctx://tool/')));

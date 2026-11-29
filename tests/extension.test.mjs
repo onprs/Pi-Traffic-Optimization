@@ -887,6 +887,7 @@ test('模型级启用：交互式 TUI 选择器、models list/reset 命令与配
   assert.equal(isModelAllowed(normalized, { provider: 'openai', id: 'gpt-5' }), false);
   assert.equal(isModelAllowed(normalized, { provider: 'openai', id: 'gpt-5-mini' }), true);
   assert.equal(isModelEnabled({ ...normalized, enabled: false }, { provider: 'openai', id: 'gpt-5-mini' }), false);
+  assert.equal(isModelEnabled({ ...normalized, enabled: false }, { provider: 'antigravity', id: 'gemini-4-neon' }), true, '全局默认关闭时显式设为 true 的模型应立即启用');
 
   const dir = await mkdtemp(join(tmpdir(), 'pi-traffic-select-'));
   const keys = ['PI_TRAFFIC_OPT_CONFIG_PATH', 'PI_TRAFFIC_OPT_CACHE_DIR', 'PI_TRAFFIC_OPT_REPORT_DIR', 'PI_TRAFFIC_OPT_ARCHIVE_DIR'];
@@ -1135,6 +1136,95 @@ test('WebSocket 传输（openai-codex-responses）：全量帧、增量续传帧
     await app.emit('session_shutdown');
   } finally {
     globalThis.WebSocket = priorWS;
+    globalThis.fetch = priorFetch;
+    for (const [key, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('全局关闭下单模型启用立即生效并显示图片压缩率、TUI 菜单状态一致及辅助请求不丢失图片指标', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pi-traffic-global-off-model-on-'));
+  const keys = ['PI_TRAFFIC_OPT_CONFIG_PATH', 'PI_TRAFFIC_OPT_CACHE_DIR', 'PI_TRAFFIC_OPT_REPORT_DIR', 'PI_TRAFFIC_OPT_ARCHIVE_DIR'];
+  const previousEnv = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  const priorFetch = globalThis.fetch;
+  const configPath = join(dir, 'config.json');
+  const reportDir = join(dir, 'report');
+  process.env.PI_TRAFFIC_OPT_CONFIG_PATH = configPath;
+  process.env.PI_TRAFFIC_OPT_CACHE_DIR = join(dir, 'cache');
+  process.env.PI_TRAFFIC_OPT_REPORT_DIR = reportDir;
+  process.env.PI_TRAFFIC_OPT_ARCHIVE_DIR = join(dir, 'archive');
+  await writeFile(configPath, JSON.stringify({ enabled: false, skipBelowKB: 0, cache: { enabled: false }, logging: 'off' }));
+  globalThis.fetch = async () => new Response('{}', { status: 200 });
+  try {
+    const modelA = { baseUrl: 'https://example.test/v1', provider: 'Codex-Api', id: 'gpt-6.2-sol', api: 'openai-responses' };
+    const modelB = { baseUrl: 'https://example.test/v1', provider: 'antigravity', id: 'gemini-4-carbon', api: 'openai-responses' };
+    const menuSnapshots = [];
+    let menuStep = 0;
+    const app = await harness({
+      mode: 'tui',
+      model: modelA,
+      modelRegistry: { getAvailable: () => [modelA, modelB], getAll: () => [modelA, modelB] },
+      select: async (title, options) => {
+        menuSnapshots.push({ title, options });
+        if (menuStep === 0) {
+          menuStep++;
+          // 在全局关闭的主菜单中，当前模型必须诚实显示“已关闭 → 点击启用”，点击后立即启用
+          return options.find((opt) => opt.includes('当前模型 (Codex-Api/gpt-6.2-sol)：已关闭 → 点击启用'));
+        }
+        return undefined;
+      },
+    });
+    await app.emit('session_start');
+    // 初始全局关闭：不显示图片压缩率，隐藏 context_recall
+    assert.equal(app.statuses.at(-1), '累计上传 0.000 MiB | 当前 0.000 MiB');
+    assert.equal(app.tools.get('context_recall').exposure, 'hidden');
+
+    // 打开主菜单点击启用当前模型：即使全局默认仍为 false，当前模型立即生效，状态栏立刻出现图片压缩率
+    await app.command.handler('', app.ctx);
+    assert.equal(menuSnapshots.length, 1);
+    assert.ok(menuSnapshots[0].options.some((opt) => opt.includes('当前模型 (Codex-Api/gpt-6.2-sol)：已关闭 → 点击启用')));
+    assert.equal(JSON.parse(await readFile(configPath, 'utf8')).enabled, false);
+    assert.equal(JSON.parse(await readFile(configPath, 'utf8')).models['Codex-Api/gpt-6.2-sol'], true);
+    assert.equal(app.tools.get('context_recall').exposure, 'direct');
+    assert.match(app.statuses.at(-1), /图片压缩率 0\.0%$/);
+
+    // 发送图片前夹杂一次非推理载荷的 before_provider_request，不应冲掉刚生成的图片压缩指标
+    const raw = Buffer.alloc(360 * 360 * 3);
+    let seed = 77;
+    for (let i = 0; i < raw.length; i++) { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; raw[i] = seed & 255; }
+    const pngB64 = (await sharp(raw, { raw: { width: 360, height: 360, channels: 3 } }).png().toBuffer()).toString('base64');
+    const messages = [{ role: 'user', content: [{ type: 'text', text: '测试图' }, { type: 'image', mimeType: 'image/png', data: pngB64 }] }];
+    const transformed = await app.emit('context_with_system', { messages });
+    assert.equal(transformed.messages[0].content[1].mimeType, 'image/webp');
+    app.emit('before_provider_request', { payload: { unrelatedClassifierPayload: true } });
+    const payload = payloadFor(transformed.messages);
+    const body = JSON.stringify(payload);
+    app.emit('before_provider_request', { payload });
+    await globalThis.fetch(endpoint, { method: 'POST', body });
+    await app.emit('message_end', { message: { role: 'assistant', usage: { input: 50, cacheRead: 0, cacheWrite: 0 } } });
+    const rate = app.statuses.at(-1).match(/图片压缩率 ([\d.]+%)/)?.[1];
+    assert.ok(rate && rate !== '0.0%', `单独启用模型发图后应显示真实非零压缩率，实际: ${app.statuses.at(-1)}`);
+
+    // 切换到未单独启用的 modelB：仍跟随全局默认关闭，不显示图片压缩率
+    app.setModel(modelB);
+    await app.emit('model_select', { model: modelB, previousModel: modelA, source: 'set' });
+    assert.equal(app.statuses.at(-1).includes('图片压缩率'), false);
+    assert.equal(app.tools.get('context_recall').exposure, 'hidden');
+
+    // 用大小写不同的模型标识执行命令行启用：自动匹配规范模型键并立即显示压缩率
+    await app.command.handler('model on ANTIGRAVITY/GEMINI-4-CARBON', app.ctx);
+    assert.ok(app.statuses.at(-1).endsWith(`图片压缩率 ${rate}`));
+    assert.equal(JSON.parse(await readFile(configPath, 'utf8')).models['antigravity/gemini-4-carbon'], true);
+
+    // 执行全局 off：清除全部单模型显式 true 覆盖，所有模型回到关闭态
+    await app.command.handler('off', app.ctx);
+    assert.deepEqual(JSON.parse(await readFile(configPath, 'utf8')).models, {});
+    assert.equal(app.statuses.at(-1).includes('图片压缩率'), false);
+    await app.emit('session_shutdown');
+  } finally {
     globalThis.fetch = priorFetch;
     for (const [key, value] of Object.entries(previousEnv)) {
       if (value === undefined) delete process.env[key];

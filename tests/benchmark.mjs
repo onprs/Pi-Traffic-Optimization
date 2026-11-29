@@ -50,7 +50,8 @@ try {
     {tool:'context_recall',args:(p,find)=>({id:find(p,'call_2'),query:'undefined reference',around:4})},
     {tool:'context_recall',args:(p,find)=>({id:find(p,'call_3','image')})},
     ...Array.from({length:8},()=>({tool:'bash',args:{command:'node --version'}})), {finish:true}];
-  const recall=await runSession({workspace,output:join(output,'recall'),steps:recallSteps,configOverrides:{keepRecentTokens:0}});
+  const recall=await runSession({workspace,output:join(output,'recall'),compactWindow:50000,steps:recallSteps,
+    configOverrides:{keepRecentTokens:0,gc:{cooldownTurns:2,lowPressureMinWindowShare:0.01,lowMediumMinWindowShare:0.01,minWindowShare:0.01,minBatchShare:0.05}}});
   const pages=recall.canonical.filter(m=>m.toolName==='context_recall');
   assert.equal(pages.length,3,JSON.stringify(pages.map(p=>({isError:p.isError,text:p.content?.[0]?.text?.slice(0,500)}))));
   assert.ok(pages.every(p=>!p.isError),JSON.stringify({pages:pages.map(p=>p.content?.[0]?.text), executions:recall.executions, last:recall.requests.at(-1)?.payload.input.filter(x=>x.type==='function_call_output').map(x=>({call:x.call_id,output:x.output?.slice?.(0,500)}))}));

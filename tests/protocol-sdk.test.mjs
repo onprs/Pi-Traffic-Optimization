@@ -111,7 +111,7 @@ async function runProtocol({ sdk, root, api, directory, workspace, fixture }) {
     const account = Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'local-test' } })).toString('base64url');
     runtime.registerProvider('protocol-test', { api, baseUrl, apiKey: api === 'openai-codex-responses' ? `test.${account}.test` : 'local-test-only',
       models: [{ api, id: 'test-model', name: '协议测试模型', reasoning: false, input: ['text', 'image'],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000000, maxTokens: 1024 }] });
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 48000, maxTokens: 1024 }] });
     const model = runtime.getModel('protocol-test', 'test-model');
     const settings = sdk.SettingsManager.inMemory({ defaultTools: ['read', 'context_recall'], transport: 'sse',
       compaction: { enabled: false }, retry: { enabled: false }, images: { autoResize: false }, cacheWarming: 'off' });
@@ -224,7 +224,7 @@ test('Pi SDK：antigravity-acp 自定义 streamSimple provider 的投影契约�
       api, baseUrl: 'acp://antigravity-cli', apiKey: 'agy-managed',
       models: [{
         api, id: 'gemini-4-neon', name: 'Gemini 4 Neon', reasoning: true, input: ['text', 'image'],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000000, maxTokens: 8192,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 48000, maxTokens: 8192,
       }],
       // 模拟 pi-antigravity-bridge 的 streamSimple：把可见消息转成 ACP session/prompt 并触发 onPayload/onResponse。
       streamSimple: (model, context, options) => {
