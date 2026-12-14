@@ -258,6 +258,60 @@ test('antigravity-acp：session/prompt 与宿主 MCP 工具回传载荷分类、
   );
   assert.equal(deferredMultiImgMetrics.results.length, 1);
   assert.equal(deferredMultiImgMetrics.results[0].image_bytes, data.length * 2);
+
+  // 非 XML 历史重放格式（[Historical tool call / output / image]）：acp-stdio 回退路径分类、图片归属与正文行内结束标记保护
+  const inlineEndMarkerBody = [
+    'const s = "[End historical tool output]";',
+    'TAIL_BODY_STILL_TOOL_RESULT_' + 'z'.repeat(400),
+  ].join('\n');
+  const nonXmlReplayPayload = {
+    sessionId: 'agy-session-nonxml-replay',
+    preloadedTurns: [
+      {
+        userText: [
+          '<conversation-checkpoint part="1/1">',
+          '<assistant model="gemini-4-neon">',
+          '先查看布局',
+          '[Historical tool call: tool="agy_read", id="call_1", args={"path":"a.svg","lines":[1,200]}]',
+          '[Historical tool call: tool="agy_tool", id="", args={"ok":true}]',
+          '</assistant>',
+          '[Historical tool output: tool="agy_read", id="call_1", status="ok"]',
+          inlineEndMarkerBody,
+          '[End historical tool output]',
+          '</conversation-checkpoint>',
+        ].join('\n'),
+        assistantAckText: 'Understood. All 1 historical context segments received as read-only transcript.',
+      },
+    ],
+    prompt: [
+      { type: 'text', text: '[Historical tool image: tool="read", id="call_img_9", status="ok"]' },
+      { type: 'image', data, mimeType: 'image/png' },
+      { type: 'text', text: '继续检查页面布局' },
+    ],
+  };
+  const nonXmlContext = sourcesFromContext([
+    { role: 'user', content: [{ type: 'image', data, mimeType: 'image/png' }] },
+    { role: 'toolResult', toolCallId: 'call_img_9', toolName: 'read', content: [{ type: 'image', data, mimeType: 'image/png' }] },
+  ]);
+  const nonXmlMetrics = analyzePayload('antigravity-acp', nonXmlReplayPayload, nonXmlContext);
+  assert.equal(nonXmlMetrics.total_payload_bytes, Buffer.byteLength(JSON.stringify(nonXmlReplayPayload)));
+  assert.ok(nonXmlMetrics.tool_call_bytes > 0, '非 XML 历史工具调用应计入 tool_call_bytes');
+  assert.ok(nonXmlMetrics.tool_result_bytes > 0, '非 XML 历史工具输出应计入 tool_result_bytes');
+  assert.ok(nonXmlMetrics.assistant_text_bytes > 0, '历史助手正文应保留在 assistant_text_bytes');
+  const agyReadNonXml = nonXmlMetrics.results.find((r) => r.tool_name === 'agy_read');
+  assert.ok(
+    agyReadNonXml && agyReadNonXml.text_bytes >= Buffer.byteLength(inlineEndMarkerBody, 'utf8'),
+    '行内 [End historical tool output] 不得截断历史工具输出统计',
+  );
+  assert.equal(nonXmlMetrics.images.length, 1);
+  assert.equal(nonXmlMetrics.images[0].tool_name, 'read');
+  assert.equal(nonXmlMetrics.images[0].source_type, 'toolResult/read image');
+  assert.equal(
+    nonXmlMetrics.total_payload_bytes,
+    ['system_bytes', 'user_text_bytes', 'assistant_text_bytes', 'tool_call_bytes',
+      'tool_result_bytes', 'image_payload_bytes', 'tool_schema_bytes', 'other_bytes']
+      .reduce((sum, key) => sum + nonXmlMetrics[key], 0),
+  );
 });
 
 test('WebSocket 端点、自定义 Anthropic /v1 端点及虚拟模型候选反查', () => {

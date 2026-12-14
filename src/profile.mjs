@@ -385,7 +385,8 @@ export function analyzePayload(api, payload, context = {}, seen = new Set(), has
     case 'acp': {
       const analyzeAssistantBlock = (block) => {
         let cursor = 0;
-        for (const match of block.matchAll(/<tool_call\b[^>]*>[\s\S]*?<\/tool_call>/g)) {
+        const callPattern = /(?:<tool_call\b[^>]*>[\s\S]*?<\/tool_call>|(?<=^|\n)\[Historical tool call: tool="[^"]*", id="[^"]*", args=[^\r\n]*\](?=\r?\n|$))/g;
+        for (const match of block.matchAll(callPattern)) {
           if (match.index > cursor) addText('assistant_text_bytes', block.slice(cursor, match.index));
           addText('tool_call_bytes', match[0]);
           cursor = match.index + match[0].length;
@@ -397,7 +398,9 @@ export function analyzePayload(api, payload, context = {}, seen = new Set(), has
           addText('system_bytes', text);
           return undefined;
         }
-        const wholeToolMatch = /^\s*<tool_result\b([^>]*)>[\s\S]*<\/tool_result>\s*$/.exec(text);
+        const wholeToolMatch =
+          /^\s*<tool_result\b([^>]*)>[\s\S]*<\/tool_result>\s*$/.exec(text) ??
+          /^\s*\[Historical tool image: ([^\r\n\]]*)\]\s*$/.exec(text);
         if (wholeToolMatch) {
           const nameMatch = /\btool="([^"]+)"/.exec(wholeToolMatch[1]);
           const toolName = nameMatch?.[1] ?? 'unknown';
@@ -408,7 +411,7 @@ export function analyzePayload(api, payload, context = {}, seen = new Set(), has
           analyzeAssistantBlock(text);
           return undefined;
         }
-        const tagPattern = /<(workspace_context|task_instructions)>[\s\S]*?<\/\1>|<tool_result\b([^>]*)>[\s\S]*?<\/tool_result>|<assistant\b[^>]*>[\s\S]*?<\/assistant>/g;
+        const tagPattern = /<(workspace_context|task_instructions)>[\s\S]*?<\/\1>|(?:<tool_result\b([^>]*)>[\s\S]*?<\/tool_result>|(?<=^|\n)\[Historical tool output: ([^\r\n\]]*)\]\r?\n(?:[\s\S]*?\r?\n)?\[End historical tool output\](?=\r?\n|$)|(?<=^|\n)\[Historical tool image: ([^\r\n\]]*)\](?=\r?\n|$))|<assistant\b[^>]*>[\s\S]*?<\/assistant>/g;
         let cursor = 0;
         let trailingResult;
         for (const match of text.matchAll(tagPattern)) {
@@ -417,8 +420,9 @@ export function analyzePayload(api, payload, context = {}, seen = new Set(), has
           if (match[1]) {
             addText('system_bytes', chunk);
             trailingResult = undefined;
-          } else if (match[2] !== undefined) {
-            const nameMatch = /\btool="([^"]+)"/.exec(match[2]);
+          } else if (match[2] !== undefined || match[3] !== undefined || match[4] !== undefined) {
+            const attrs = match[2] ?? match[3] ?? match[4] ?? '';
+            const nameMatch = /\btool="([^"]+)"/.exec(attrs);
             const toolName = nameMatch?.[1] ?? 'unknown';
             result(toolName, () => addText('tool_result_bytes', chunk));
             trailingResult = results.at(-1);
